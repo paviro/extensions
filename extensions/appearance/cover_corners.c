@@ -32,6 +32,7 @@ enum {
     COARSE = 6,    /* 8 units, so that the cubes of a large curve fit */
     FINE_REACH = 23 * 512, /* the largest curve in fine units */
     EASED_RADIUS = RVT_COVER_RADIUS_MAX - ROUND_STEPS,
+    TURNED = 64,
     PAGE_REACH = 34, /* of the page's 256 pixels: its title stays clear */
 };
 
@@ -168,6 +169,34 @@ static inline int32_t larger(int32_t a, int32_t b)
     return a > b ? a : b;
 }
 
+/* How far the cover is turned, up to TURNED: 0 where it faces the viewer. */
+static int32_t turn;
+
+/* A cover turns around its upright middle, so its sides lie at different depths. At
+ * TURNED the upper edge of the middle cover in Cover Flow rises by about 4 pixels. */
+static int32_t turn_of(const uint8_t *renderer)
+{
+    const int32_t *points = RV_FIELD(renderer + ArtworkRenderer_cover_points,
+                                     GLVertexArray_data, const int32_t *);
+    int32_t apart = size(points[2] - points[3 + 2]) >> 12; /* sixteenths of a unit */
+    return apart < TURNED ? apart : TURNED;
+}
+
+/* Where the curve starts in s and in t, for the steps to the next pixel. A cover that
+ * faces the viewer has a whole pixel at its upper and lower edge, and its values are
+ * those of the pixel's far side. The edges of a turned cover are steps: there the
+ * curve ends half a pixel outside. In between it moves. */
+static int32_t start_across(int32_t step)
+{
+    return curve - size(step) / 2 * turn / TURNED;
+}
+
+static int32_t start_along(int32_t step, int32_t t_end)
+{
+    int32_t half = size(step) / 2;
+    return t_end ? curve + half - half * 2 * turn / TURNED : curve - half;
+}
+
 static int circle; /* cover_corners_round, 0 on the page */
 
 /* The curve of the quad in units of `fine`, small enough for its cube. */
@@ -244,8 +273,8 @@ static int32_t clear_of(int32_t s_step, int32_t t_step, const struct steps *down
 }
 
 /* The part of a pixel inside the curve, of 255, from its `left` of `to_curve`.
- * `turn` is -1 where only one of `x` and `y` grows with s or t. */
-static int part_inside(int32_t left, int32_t x, int32_t y, int turn, int32_t s_right,
+ * `sign` is -1 where only one of `x` and `y` grows with s or t. */
+static int part_inside(int32_t left, int32_t x, int32_t y, int sign, int32_t s_right,
                        int32_t t_right, const struct steps *down_steps)
 {
     int32_t x2 = x * x, y2 = y * y;
@@ -254,7 +283,7 @@ static int part_inside(int32_t left, int32_t x, int32_t y, int turn, int32_t s_r
         x2 = (x2 * (ROUND_STEPS - circle) + reach * x / 3 * 2 * circle) / ROUND_STEPS;
         y2 = (y2 * (ROUND_STEPS - circle) + reach * y / 3 * 2 * circle) / ROUND_STEPS;
     }
-    y2 *= turn;
+    y2 *= sign;
     int32_t right = size(x2 * s_right + y2 * t_right);
     int32_t down = size(x2 * down_steps->s + y2 * down_steps->t);
     int32_t slope = right > down ? right + down / 8 * 3 : down + right / 8 * 3;
@@ -336,16 +365,11 @@ static int cut(void *tile, const int32_t *s, const int32_t *t, int32_t t_end,
                uint8_t *mask)
 {
     int tested = apple.all == GLTile_TestDepth;
-    /* A cover that faces the viewer has a whole pixel at its upper and lower edge,
-     * and its values are those of the pixel's far side. The edges of a turned cover
-     * are steps: there the curve ends half a pixel outside. */
-    int front = t[0] == t[2] && t[1] == t[3]; /* t is the same along a row */
-    int upright = !(s[1] | s[3]);             /* s is the same in each row */
-    int32_t half = size(t[1]) / 2;
+    int upright = !(s[1] | s[3]); /* s is the same in each row */
     const struct steps down = {s[1] >> fine, t[1] >> fine};
     struct line across, along;
-    set_start(&along, front && t_end ? curve + half : curve - half, t_end);
-    set_start(&across, front ? curve : curve - size((s[2] - s[0]) / TILE) / 2, WHOLE);
+    set_start(&along, start_along(t[1], t_end), t_end);
+    set_start(&across, start_across((s[2] - s[0]) / TILE), WHOLE);
     set_line(&across, s[0], s[2]);
     if (upright) {
         /* Most tiles of a cover lie inside the curve, or outside a large one. The
@@ -379,8 +403,7 @@ static int cut(void *tile, const int32_t *s, const int32_t *t, int32_t t_end,
             continue;
         if (!upright) {
             int32_t left = s[0] + y * s[1], right = s[2] + y * s[3];
-            set_start(&across, front ? curve : curve - size((right - left) / TILE) / 2,
-                      WHOLE);
+            set_start(&across, start_across((right - left) / TILE), WHOLE);
             set_line(&across, left, right);
         }
         set_line(&along, t[0] + y * t[1], t[2] + y * t[3]);
@@ -452,6 +475,7 @@ static uint32_t draw_quad(uint32_t mesh, const uint8_t *renderer, const void *ne
 {
     curve = WHOLE / COVER_SIDE * cover_corners_reach();
     circle = cover_corners_round();
+    turn = turn_of(renderer);
     if (shows_back(renderer)) {
         curve = WHOLE / COVER_SIDE * page_reach() / 2;
         circle = 0;
